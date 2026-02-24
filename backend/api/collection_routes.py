@@ -1,4 +1,4 @@
-# backend/api/collection_routes.py
+﻿# backend/api/collection_routes.py
 """
 Collection upload routes for Phase 0.
 """
@@ -7,21 +7,22 @@ import hashlib
 import json
 import uuid
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from config import settings
-from services.llm_gateway.gateway import LLMGateway
 from services.skills.ingest_skill import IngestSkill
 from services.skills.parse_skill import ParseSkill
 from services.skills.template_profile_skill import TemplateProfileSkill
+from services.skills.extraction_tool import ExtractionSkill
 from services.template_resolver import TemplateResolver
 from services.skills.mapping_skill import MappingSkill
 from services.skills.validation_skill import ValidationSkill
 from models.template_registry import fetch_template_by_id
-from models.db import insert_professional_data, insert_run_log
+from models.db import fetch_run_state, insert_professional_data, insert_run_log, upsert_run_state
 
 router = APIRouter()
 
@@ -57,9 +58,9 @@ DEFAULT_PROMPT = """# 回弹法检测表结构化抽取 Skill Prompt（稳定性
 - 检测部位
 - 检测日期
 - 设计强度等级
-- 混凝土强度推定值_MPa
-- 碳化深度计算值_mm（数组）
-- 碳化深度平均值_mm
+- 混凝土强度推定值（MPa）
+- 碳化深度计算值（mm）（数组）
+- 碳化深度平均值（mm）
 
 ## 字段抽取规则
 
@@ -74,7 +75,7 @@ DEFAULT_PROMPT = """# 回弹法检测表结构化抽取 Skill Prompt（稳定性
 - 无法完整识别则为 null
 
 ### 检测日期
-- 来源：表头字段“检测日期/测试日期”
+- 来源：表头字段“检测日期 / 测试日期”
 - 原样输出，无法识别则为 null
 
 ### 设计强度等级
@@ -82,20 +83,20 @@ DEFAULT_PROMPT = """# 回弹法检测表结构化抽取 Skill Prompt（稳定性
 - 合法格式：C + 数字（如 C30）
 - 只允许表头来源，其它位置忽略
 
-### 混凝土强度推定值_MPa
+### 混凝土强度推定值（MPa）
 - 来源：表格右下角“混凝土强度推定值（MPa）”
-- 必须为数值型
-- 若明显异常（低于测区平均值 5MPa 以上），输出 null
+- 必须为数值类型
+- 若明显异常（低于测区平均值 5 MPa 以上），输出 null
 
-### 碳化深度计算值_mm
-- 必须识别到“碳化深度(mm)”及子列“测值 / 计算”
+### 碳化深度计算值（mm）
+- 必须识别到“碳化深度（mm）”及子列“测值 / 计算”
 - 只允许使用“计算”列
 - 每测区最多 1 个值
 - 缺失的测区直接跳过
 - 有效测区 < 5 时，字段整体为 null
 
-### 碳化深度平均值_mm
-- 仅基于碳化深度计算值_mm 计算
+### 碳化深度平均值（mm）
+- 仅基于“碳化深度计算值（mm）”计算
 - 公式：平均值 = 数组求和 / 数量
 - 不允许直接抄表中已有平均值
 - 数组为空则为 null
@@ -110,9 +111,9 @@ DEFAULT_PROMPT = """# 回弹法检测表结构化抽取 Skill Prompt（稳定性
 {
   "检测部位": "...",
   "设计强度等级": "C30",
-  "混凝土强度推定值_MPa": 0.0,
-  "碳化深度计算值_mm": [],
-  "碳化深度平均值_mm": 0.0
+  "混凝土强度推定值（MPa）": 0.0,
+  "碳化深度计算值（mm）": [],
+  "碳化深度平均值（mm）": 0.0
 }
 
 ## 稳定性硬约束
@@ -121,6 +122,7 @@ DEFAULT_PROMPT = """# 回弹法检测表结构化抽取 Skill Prompt（稳定性
 - 不得跨表合并数据
 - 宁可输出 null，不可输出错误数值
 """
+
 
 
 class ConfirmRequest(BaseModel):
@@ -141,6 +143,11 @@ class CommitRequest(BaseModel):
     use_llm: bool = True
     persist_result: bool = True
     run_id: Optional[str] = None
+
+
+class ResumeRequest(BaseModel):
+    run_id: str
+    from_stage: Optional[str] = None
 
 
 def _hash_record_instance(source_hash: str, chunk_id: str, template_id: str, schema_version: str) -> str:
@@ -176,6 +183,410 @@ def _parse_chunk_pages(chunk_id: str, selection: dict, total_pages: int) -> Opti
         except ValueError:
             return None
     return None
+
+
+def _set_run_state(
+    *,
+    run_id: str,
+    project_id: str,
+    node_id: str,
+    status: str,
+    current_stage: Optional[str],
+    last_success_stage: Optional[str],
+    context: Optional[dict] = None,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
+) -> None:
+    upsert_run_state(
+        {
+            "run_id": run_id,
+            "project_id": project_id,
+            "node_id": node_id,
+            "status": status,
+            "current_stage": current_stage,
+            "last_success_stage": last_success_stage,
+            "context": context or {},
+            "error_code": error_code,
+            "error_message": error_message,
+        }
+    )
+
+
+async def _run_post_ingest_pipeline(
+    *,
+    run_id: str,
+    project_id: str,
+    node_id: str,
+    node_label: Optional[str],
+    prompt: Optional[str],
+    template_id: Optional[str],
+    use_llm: bool,
+    persist_result: bool,
+    ingest_result: dict,
+    file_type: str,
+    file_size: int,
+):
+    result = {
+        "project_id": project_id,
+        "node_id": node_id,
+        "object_key": ingest_result["object_key"],
+        "source_hash": ingest_result["source_hash"],
+        "filename": ingest_result["filename"],
+        "file_type": file_type,
+        "file_size": file_size,
+        "upload_date": datetime.now().isoformat(),
+        "run_id": run_id,
+    }
+
+    _set_run_state(
+        run_id=run_id,
+        project_id=project_id,
+        node_id=node_id,
+        status="RUNNING",
+        current_stage="parse",
+        last_success_stage="ingest",
+        context={
+            "ingest_result": ingest_result,
+            "node_label": node_label,
+            "prompt": prompt,
+            "template_id": template_id,
+            "use_llm": use_llm,
+            "persist_result": persist_result,
+            "file_type": file_type,
+            "file_size": file_size,
+        },
+    )
+    parse_skill = ParseSkill()
+    prompt_label = node_label or node_id
+    llm_prompt = prompt or DEFAULT_PROMPT + f"\n\n# 当前节点\n{prompt_label}"
+    parse_result = await parse_skill.execute(
+        ingest_result=ingest_result,
+        use_llm=False,
+    )
+    insert_run_log(
+        {
+            "run_id": run_id,
+            "project_id": project_id,
+            "node_id": node_id,
+            "record_id": None,
+            "status": "SUCCESS",
+            "stage": "parse",
+            "prompt_version": "v1",
+            "schema_version": "v1",
+            "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
+            "skill_steps": {"parse_id": parse_result["parse_id"]},
+            "llm_usage": parse_result.get("llm_usage", {}),
+            "total_cost": 0,
+            "error_message": None,
+        }
+    )
+    _set_run_state(
+        run_id=run_id,
+        project_id=project_id,
+        node_id=node_id,
+        status="RUNNING",
+        current_stage="template_resolve" if use_llm else "mapping",
+        last_success_stage="parse",
+        context={
+            "ingest_result": ingest_result,
+            "node_label": node_label,
+            "prompt": prompt,
+            "template_id": template_id,
+            "use_llm": use_llm,
+            "persist_result": persist_result,
+            "file_type": file_type,
+            "file_size": file_size,
+        },
+    )
+
+    template_profile = None
+    resolved_template = None
+    if use_llm:
+        profile_skill = TemplateProfileSkill()
+        template_profile = await profile_skill.execute(parse_result.get("page_images", []))
+        resolver = TemplateResolver()
+        resolved_template = resolver.resolve(
+            fingerprint=template_profile.get("fingerprint"),
+            template_id=template_id,
+        )
+        insert_run_log(
+            {
+                "run_id": run_id,
+                "project_id": project_id,
+                "node_id": node_id,
+                "record_id": None,
+                "status": "SUCCESS" if resolved_template else "FAILED",
+                "stage": "template_resolve",
+                "prompt_version": None,
+                "schema_version": "v1",
+                "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
+                "skill_steps": {
+                    "fingerprint": template_profile.get("fingerprint"),
+                    "template_id": resolved_template.get("template_id") if resolved_template else None,
+                },
+                "llm_usage": {},
+                "total_cost": 0,
+                "error_message": None if resolved_template else "unknown_template",
+            }
+        )
+        if not resolved_template:
+            _set_run_state(
+                run_id=run_id,
+                project_id=project_id,
+                node_id=node_id,
+                status="FAILED",
+                current_stage="template_resolve",
+                last_success_stage="parse",
+                context={
+                    "ingest_result": ingest_result,
+                    "node_label": node_label,
+                    "prompt": prompt,
+                    "template_id": template_id,
+                    "use_llm": use_llm,
+                    "persist_result": persist_result,
+                    "file_type": file_type,
+                    "file_size": file_size,
+                },
+                error_code="unknown_template",
+                error_message="Template resolution failed.",
+            )
+            result["template_resolution"] = {
+                "status": "unknown_template",
+                "profile": template_profile,
+            }
+            result["parse_result"] = {
+                "parse_id": parse_result["parse_id"],
+                "structured_data": {},
+                "evidence_refs": parse_result.get("evidence_refs", []),
+                "page_images_count": len(parse_result.get("page_images", [])),
+            }
+            return result
+
+        _set_run_state(
+            run_id=run_id,
+            project_id=project_id,
+            node_id=node_id,
+            status="RUNNING",
+            current_stage="extract",
+            last_success_stage="template_resolve",
+            context={
+                "ingest_result": ingest_result,
+                "node_label": node_label,
+                "prompt": prompt,
+                "template_id": template_id,
+                "use_llm": use_llm,
+                "persist_result": persist_result,
+                "file_type": file_type,
+                "file_size": file_size,
+            },
+        )
+        llm_prompt = resolved_template.get("prompt") or llm_prompt
+        extraction_skill = ExtractionSkill()
+        extraction_result = await extraction_skill.execute(
+            images=parse_result.get("page_images", []),
+            prompt=llm_prompt,
+        )
+        parse_result["structured_data"] = extraction_result.get("structured_data", {})
+        if extraction_result.get("parse_error"):
+            parse_result["parse_error"] = extraction_result.get("parse_error")
+            parse_result["structured_data_raw"] = extraction_result.get("structured_data_raw")
+        parse_result["llm_usage"] = extraction_result.get("llm_usage", {})
+        result["template_resolution"] = {
+            "status": "matched",
+            "template_id": resolved_template.get("template_id"),
+            "dataset_key": resolved_template.get("dataset_key"),
+            "fingerprint": resolved_template.get("fingerprint"),
+        }
+        _set_run_state(
+            run_id=run_id,
+            project_id=project_id,
+            node_id=node_id,
+            status="RUNNING",
+            current_stage="mapping",
+            last_success_stage="extract",
+            context={
+                "ingest_result": ingest_result,
+                "node_label": node_label,
+                "prompt": prompt,
+                "template_id": template_id,
+                "use_llm": use_llm,
+                "persist_result": persist_result,
+                "file_type": file_type,
+                "file_size": file_size,
+            },
+        )
+
+    result["parse_result"] = {
+        "parse_id": parse_result["parse_id"],
+        "structured_data": parse_result.get("structured_data", {}),
+        "evidence_refs": parse_result.get("evidence_refs", []),
+        "page_images_count": len(parse_result.get("page_images", [])),
+    }
+
+    mapping_skill = MappingSkill()
+    mapping_result = mapping_skill.execute(
+        project_id=project_id,
+        node_id=node_id,
+        source_hash=ingest_result["source_hash"],
+        structured_data=parse_result.get("structured_data"),
+        evidence_refs=parse_result.get("evidence_refs"),
+        run_id=run_id,
+        test_item_override=node_label,
+    )
+    if resolved_template:
+        mapping_result["mapped"]["test_value_json"] = mapping_result["mapped"].get("test_value_json") or {}
+        mapping_result["mapped"]["test_value_json"]["template_id"] = resolved_template.get("template_id")
+        mapping_result["mapped"]["test_value_json"]["dataset_key"] = resolved_template.get("dataset_key")
+    insert_run_log(
+        {
+            "run_id": run_id,
+            "project_id": project_id,
+            "node_id": node_id,
+            "record_id": None,
+            "status": "SUCCESS",
+            "stage": "mapping",
+            "prompt_version": "v1",
+            "schema_version": "v1",
+            "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
+            "skill_steps": {"test_item": mapping_result["mapped"].get("test_item")},
+            "llm_usage": {},
+            "total_cost": 0,
+            "error_message": None,
+        }
+    )
+    _set_run_state(
+        run_id=run_id,
+        project_id=project_id,
+        node_id=node_id,
+        status="RUNNING",
+        current_stage="validation",
+        last_success_stage="mapping",
+        context={
+            "ingest_result": ingest_result,
+            "node_label": node_label,
+            "prompt": prompt,
+            "template_id": template_id,
+            "use_llm": use_llm,
+            "persist_result": persist_result,
+            "file_type": file_type,
+            "file_size": file_size,
+        },
+    )
+
+    validation_rules = resolved_template.get("validation_rules") if resolved_template else None
+    validation_skill = ValidationSkill(rules_override=validation_rules)
+    validation_result = validation_skill.execute(
+        mapping_result["mapped"],
+        mapping_result.get("meta"),
+    )
+    insert_run_log(
+        {
+            "run_id": run_id,
+            "project_id": project_id,
+            "node_id": node_id,
+            "record_id": None,
+            "status": "SUCCESS" if validation_result.is_valid else "FAILED",
+            "stage": "validation",
+            "prompt_version": "v1",
+            "schema_version": "v1",
+            "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
+            "skill_steps": {
+                "errors": validation_result.errors,
+                "warnings": validation_result.warnings,
+            },
+            "llm_usage": {},
+            "total_cost": 0,
+            "error_message": None if validation_result.is_valid else "; ".join(validation_result.errors),
+        }
+    )
+    result["validation_result"] = {
+        "is_valid": validation_result.is_valid,
+        "errors": validation_result.errors,
+        "warnings": validation_result.warnings,
+        "policy": validation_result.policy,
+    }
+    result["mapping_payload"] = mapping_result["mapped"]
+    result["mapping_result"] = {"record_id": None}
+
+    if persist_result and validation_result.is_valid:
+        _set_run_state(
+            run_id=run_id,
+            project_id=project_id,
+            node_id=node_id,
+            status="RUNNING",
+            current_stage="persist",
+            last_success_stage="validation",
+            context={
+                "ingest_result": ingest_result,
+                "node_label": node_label,
+                "prompt": prompt,
+                "template_id": template_id,
+                "use_llm": use_llm,
+                "persist_result": persist_result,
+                "file_type": file_type,
+                "file_size": file_size,
+            },
+        )
+        record_id = insert_professional_data(validation_result.normalized)
+        insert_run_log(
+            {
+                "run_id": run_id,
+                "project_id": project_id,
+                "node_id": node_id,
+                "record_id": record_id,
+                "status": "SUCCESS",
+                "stage": "persist",
+                "prompt_version": "v1",
+                "schema_version": "v1",
+                "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
+                "skill_steps": {"record_id": record_id},
+                "llm_usage": {},
+                "total_cost": 0,
+                "error_message": None,
+            }
+        )
+        result["mapping_result"] = {"record_id": record_id}
+        _set_run_state(
+            run_id=run_id,
+            project_id=project_id,
+            node_id=node_id,
+            status="SUCCESS",
+            current_stage="completed",
+            last_success_stage="persist",
+            context={
+                "ingest_result": ingest_result,
+                "node_label": node_label,
+                "prompt": prompt,
+                "template_id": template_id,
+                "use_llm": use_llm,
+                "persist_result": persist_result,
+                "file_type": file_type,
+                "file_size": file_size,
+            },
+        )
+    else:
+        _set_run_state(
+            run_id=run_id,
+            project_id=project_id,
+            node_id=node_id,
+            status="SUCCESS" if validation_result.is_valid else "FAILED",
+            current_stage="completed" if validation_result.is_valid else "validation",
+            last_success_stage="validation" if validation_result.is_valid else "mapping",
+            context={
+                "ingest_result": ingest_result,
+                "node_label": node_label,
+                "prompt": prompt,
+                "template_id": template_id,
+                "use_llm": use_llm,
+                "persist_result": persist_result,
+                "file_type": file_type,
+                "file_size": file_size,
+            },
+            error_code=None if validation_result.is_valid else "validation_failed",
+            error_message=None if validation_result.is_valid else "; ".join(validation_result.errors),
+        )
+
+    return result
 
 
 @router.post("/collection/upload")
@@ -239,8 +650,40 @@ async def upload_file(
         )
 
         file_type = "pdf" if file.filename and file.filename.lower().endswith(".pdf") else "image"
+        _set_run_state(
+            run_id=run_id,
+            project_id=project_id,
+            node_id=node_id,
+            status="RUNNING",
+            current_stage="ingest",
+            last_success_stage="ingest",
+            context={
+                "ingest_result": ingest_result,
+                "node_label": node_label,
+                "prompt": prompt,
+                "template_id": template_id,
+                "use_llm": use_llm,
+                "persist_result": persist_result,
+                "file_type": file_type,
+                "file_size": file_size,
+            },
+        )
+        if auto_parse:
+            return await _run_post_ingest_pipeline(
+                run_id=run_id,
+                project_id=project_id,
+                node_id=node_id,
+                node_label=node_label,
+                prompt=prompt,
+                template_id=template_id,
+                use_llm=use_llm,
+                persist_result=persist_result,
+                ingest_result=ingest_result,
+                file_type=file_type,
+                file_size=file_size,
+            )
 
-        result = {
+        return {
             "project_id": project_id,
             "node_id": node_id,
             "object_key": ingest_result["object_key"],
@@ -251,199 +694,19 @@ async def upload_file(
             "upload_date": datetime.now().isoformat(),
             "run_id": run_id,
         }
-
-        if auto_parse:
-            llm_gateway = LLMGateway()
-            parse_skill = ParseSkill(llm_gateway=llm_gateway)
-            prompt_label = node_label or node_id
-            llm_prompt = prompt or DEFAULT_PROMPT + f"\n\n# 当前节点\n{prompt_label}"
-            parse_result = await parse_skill.execute(
-                ingest_result=ingest_result,
-                use_llm=False,
-            )
-            template_profile = None
-            resolved_template = None
-            if use_llm:
-                profile_skill = TemplateProfileSkill(llm_gateway=llm_gateway)
-                template_profile = await profile_skill.execute(parse_result.get("page_images", []))
-                resolver = TemplateResolver()
-                resolved_template = resolver.resolve(
-                    fingerprint=template_profile.get("fingerprint"),
-                    template_id=template_id,
-                )
-                insert_run_log(
-                    {
-                        "run_id": run_id,
-                        "project_id": project_id,
-                        "node_id": node_id,
-                        "record_id": None,
-                        "status": "SUCCESS" if resolved_template else "FAILED",
-                        "stage": "template_resolve",
-                        "prompt_version": None,
-                        "schema_version": "v1",
-                        "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
-                        "skill_steps": {
-                            "fingerprint": template_profile.get("fingerprint"),
-                            "template_id": resolved_template.get("template_id") if resolved_template else None,
-                        },
-                        "llm_usage": {},
-                        "total_cost": 0,
-                        "error_message": None if resolved_template else "unknown_template",
-                    }
-                )
-                if not resolved_template:
-                    result["template_resolution"] = {
-                        "status": "unknown_template",
-                        "profile": template_profile,
-                    }
-                    result["parse_result"] = {
-                        "parse_id": parse_result["parse_id"],
-                        "structured_data": {},
-                        "evidence_refs": parse_result.get("evidence_refs", []),
-                        "page_images_count": len(parse_result.get("page_images", [])),
-                    }
-                    return result
-                llm_prompt = resolved_template.get("prompt") or llm_prompt
-                llm_response = await llm_gateway.vision_completion(
-                    provider=settings.llm_provider,
-                    model=settings.llm_model,
-                    images=parse_result.get("page_images", []),
-                    prompt=llm_prompt,
-                    response_format={"type": "json_object"},
-                )
-                raw_content = llm_response.get("content", {})
-                if isinstance(raw_content, str):
-                    try:
-                        parse_result["structured_data"] = json.loads(raw_content)
-                    except json.JSONDecodeError:
-                        parse_result["structured_data"] = {}
-                        parse_result["parse_error"] = "structured_data is not valid JSON"
-                        parse_result["structured_data_raw"] = raw_content
-                else:
-                    parse_result["structured_data"] = raw_content
-                parse_result["llm_usage"] = llm_response.get("usage", {})
-                result["template_resolution"] = {
-                    "status": "matched",
-                    "template_id": resolved_template.get("template_id"),
-                    "dataset_key": resolved_template.get("dataset_key"),
-                    "fingerprint": resolved_template.get("fingerprint"),
-                }
-            result["parse_result"] = {
-                "parse_id": parse_result["parse_id"],
-                "structured_data": parse_result.get("structured_data", {}),
-                "evidence_refs": parse_result.get("evidence_refs", []),
-                "page_images_count": len(parse_result.get("page_images", [])),
-            }
-            insert_run_log(
-                {
-                    "run_id": run_id,
-                    "project_id": project_id,
-                    "node_id": node_id,
-                    "record_id": None,
-                    "status": "SUCCESS",
-                    "stage": "parse",
-                    "prompt_version": "v1",
-                    "schema_version": "v1",
-                    "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
-                    "skill_steps": {"parse_id": parse_result["parse_id"]},
-                    "llm_usage": parse_result.get("llm_usage", {}),
-                    "total_cost": 0,
-                    "error_message": None,
-                }
-            )
-            mapping_skill = MappingSkill()
-            mapping_result = mapping_skill.execute(
-                project_id=project_id,
-                node_id=node_id,
-                source_hash=ingest_result["source_hash"],
-                structured_data=parse_result.get("structured_data"),
-                evidence_refs=parse_result.get("evidence_refs"),
-                run_id=run_id,
-                test_item_override=node_label,
-            )
-            if resolved_template:
-                mapping_result["mapped"]["test_value_json"] = mapping_result["mapped"].get("test_value_json") or {}
-                mapping_result["mapped"]["test_value_json"]["template_id"] = resolved_template.get("template_id")
-                mapping_result["mapped"]["test_value_json"]["dataset_key"] = resolved_template.get("dataset_key")
-            insert_run_log(
-                {
-                    "run_id": run_id,
-                    "project_id": project_id,
-                    "node_id": node_id,
-                    "record_id": None,
-                    "status": "SUCCESS",
-                    "stage": "mapping",
-                    "prompt_version": "v1",
-                    "schema_version": "v1",
-                    "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
-                    "skill_steps": {"test_item": mapping_result["mapped"].get("test_item")},
-                    "llm_usage": {},
-                    "total_cost": 0,
-                    "error_message": None,
-                }
-            )
-            validation_rules = resolved_template.get("validation_rules") if resolved_template else None
-            validation_skill = ValidationSkill(rules_override=validation_rules)
-            validation_result = validation_skill.execute(
-                mapping_result["mapped"],
-                mapping_result.get("meta"),
-            )
-            insert_run_log(
-                {
-                    "run_id": run_id,
-                    "project_id": project_id,
-                    "node_id": node_id,
-                    "record_id": None,
-                    "status": "SUCCESS" if validation_result.is_valid else "FAILED",
-                    "stage": "validation",
-                    "prompt_version": "v1",
-                    "schema_version": "v1",
-                    "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
-                    "skill_steps": {
-                        "errors": validation_result.errors,
-                        "warnings": validation_result.warnings,
-                    },
-                    "llm_usage": {},
-                    "total_cost": 0,
-                    "error_message": None if validation_result.is_valid else "; ".join(validation_result.errors),
-                }
-            )
-            result["validation_result"] = {
-                "is_valid": validation_result.is_valid,
-                "errors": validation_result.errors,
-                "warnings": validation_result.warnings,
-                "policy": validation_result.policy,
-            }
-            result["mapping_payload"] = mapping_result["mapped"]
-            result["mapping_result"] = {
-                "record_id": None,
-            }
-            if persist_result and validation_result.is_valid:
-                record_id = insert_professional_data(validation_result.normalized)
-                insert_run_log(
-                    {
-                        "run_id": run_id,
-                        "project_id": project_id,
-                        "node_id": node_id,
-                        "record_id": record_id,
-                        "status": "SUCCESS",
-                        "stage": "persist",
-                        "prompt_version": "v1",
-                        "schema_version": "v1",
-                        "input_file_hashes": {"source_hash": ingest_result["source_hash"]},
-                        "skill_steps": {"record_id": record_id},
-                        "llm_usage": {},
-                        "total_cost": 0,
-                        "error_message": None,
-                    }
-                )
-                result["mapping_result"] = {
-                    "record_id": record_id,
-                }
-
-        return result
     except HTTPException as exc:
         if run_id:
+            _set_run_state(
+                run_id=run_id,
+                project_id=project_id,
+                node_id=node_id,
+                status="FAILED",
+                current_stage="exception",
+                last_success_stage=None,
+                context={},
+                error_code="http_exception",
+                error_message=exc.detail if hasattr(exc, "detail") else str(exc),
+            )
             insert_run_log(
                 {
                     "run_id": run_id,
@@ -464,6 +727,17 @@ async def upload_file(
         raise
     except Exception as exc:
         if run_id:
+            _set_run_state(
+                run_id=run_id,
+                project_id=project_id,
+                node_id=node_id,
+                status="FAILED",
+                current_stage="exception",
+                last_success_stage=None,
+                context={},
+                error_code="unexpected_exception",
+                error_message=str(exc),
+            )
             insert_run_log(
                 {
                     "run_id": run_id,
@@ -537,8 +811,7 @@ async def ingest_preview(
         }
     )
 
-    llm_gateway = LLMGateway()
-    parse_skill = ParseSkill(llm_gateway=llm_gateway)
+    parse_skill = ParseSkill()
     parse_result = await parse_skill.execute(
         ingest_result=ingest_result,
         use_llm=False,
@@ -563,22 +836,12 @@ async def ingest_preview(
             # Here we treat all pages as one extraction context for simplicity unless split.
             
             # Simple strategy: Extract from all images
-            llm_response = await llm_gateway.vision_completion(
-                provider=settings.llm_provider,
-                model=settings.llm_model,
+            extraction_skill = ExtractionSkill()
+            extraction_result = await extraction_skill.execute(
                 images=page_images,
                 prompt=llm_prompt,
-                response_format={"type": "json_object"},
             )
-            raw_content = llm_response.get("content", {})
-            structured_data = {}
-            if isinstance(raw_content, str):
-                try:
-                    structured_data = json.loads(raw_content)
-                except json.JSONDecodeError:
-                    structured_data = {}
-            else:
-                structured_data = raw_content
+            structured_data = extraction_result.get("structured_data", {})
             
             # Associate this data with the "whole file" or first chunk
             extracted_data_map["global"] = structured_data
@@ -634,6 +897,7 @@ async def ingest_preview(
 async def ingest_commit(request: CommitRequest):
     """Extract and persist using a confirmed template."""
     run_id = request.run_id or str(uuid.uuid4())
+    pipeline_started_at = perf_counter()
     ingest_result = {
         "object_key": request.object_key,
         "source_hash": request.source_hash,
@@ -641,34 +905,58 @@ async def ingest_commit(request: CommitRequest):
     }
 
     try:
-        llm_gateway = LLMGateway()
-        parse_skill = ParseSkill(llm_gateway=llm_gateway)
+        _set_run_state(
+            run_id=run_id,
+            project_id=request.project_id,
+            node_id=request.node_id,
+            status="RUNNING",
+            current_stage="commit_parse",
+            last_success_stage="ingest_preview",
+            context={
+                "object_key": request.object_key,
+                "source_hash": request.source_hash,
+                "filename": ingest_result["filename"],
+                "use_llm": request.use_llm,
+                "persist_result": request.persist_result,
+            },
+        )
+
+        parse_skill = ParseSkill()
+        parse_started_at = perf_counter()
         parse_result = await parse_skill.execute(
             ingest_result=ingest_result,
             use_llm=False,
+        )
+        parse_ms = int((perf_counter() - parse_started_at) * 1000)
+        insert_run_log(
+            {
+                "run_id": run_id,
+                "project_id": request.project_id,
+                "node_id": request.node_id,
+                "record_id": None,
+                "status": "SUCCESS",
+                "stage": "parse",
+                "prompt_version": None,
+                "schema_version": "v1",
+                "input_file_hashes": {"source_hash": request.source_hash},
+                "skill_steps": {"parse_id": parse_result.get("parse_id"), "duration_ms": parse_ms},
+                "llm_usage": {},
+                "total_cost": 0,
+                "error_message": None,
+            }
         )
 
         selections = request.selections or []
         if isinstance(selections, dict):
             selections = [{"chunk_id": chunk_id, "template_id": template_id} for chunk_id, template_id in selections.items()]
-        # If selections is a list, we assume it's already in the correct format
-        
         if not selections and request.template_id:
             selections = [{"chunk_id": "page-1", "template_id": request.template_id}]
-        
-        # Fallback: if user didn't select anything but we have a single template scenario
-        if not selections:
-            # Try to see if we can just commit everything with the default template if valid? 
-            # For now, strict check.
-            pass
-
         if not selections:
             raise HTTPException(status_code=400, detail="missing_template_selection")
 
         page_images = parse_result.get("page_images", []) or []
         evidence_refs = parse_result.get("evidence_refs", []) or []
         results = []
-
         mapping_skill = MappingSkill()
 
         for selection in selections:
@@ -676,8 +964,42 @@ async def ingest_commit(request: CommitRequest):
             template_id = selection.get("template_id")
             if not chunk_id or not template_id:
                 continue
+            extract_started_at = perf_counter()
+
+            _set_run_state(
+                run_id=run_id,
+                project_id=request.project_id,
+                node_id=request.node_id,
+                status="RUNNING",
+                current_stage="extract",
+                last_success_stage="parse",
+                context={
+                    "chunk_id": chunk_id,
+                    "template_id": template_id,
+                    "source_hash": request.source_hash,
+                },
+            )
+
             template = fetch_template_by_id(template_id)
             if not template:
+                extract_ms = int((perf_counter() - extract_started_at) * 1000)
+                insert_run_log(
+                    {
+                        "run_id": run_id,
+                        "project_id": request.project_id,
+                        "node_id": request.node_id,
+                        "record_id": None,
+                        "status": "FAILED",
+                        "stage": "extract",
+                        "prompt_version": None,
+                        "schema_version": "v1",
+                        "input_file_hashes": {"source_hash": request.source_hash},
+                        "skill_steps": {"chunk_id": chunk_id, "template_id": template_id, "duration_ms": extract_ms},
+                        "llm_usage": {},
+                        "total_cost": 0,
+                        "error_message": "unknown_template",
+                    }
+                )
                 results.append(
                     {
                         "chunk_id": chunk_id,
@@ -690,6 +1012,24 @@ async def ingest_commit(request: CommitRequest):
 
             pages = _parse_chunk_pages(chunk_id, selection, len(page_images))
             if not pages:
+                extract_ms = int((perf_counter() - extract_started_at) * 1000)
+                insert_run_log(
+                    {
+                        "run_id": run_id,
+                        "project_id": request.project_id,
+                        "node_id": request.node_id,
+                        "record_id": None,
+                        "status": "FAILED",
+                        "stage": "extract",
+                        "prompt_version": template.get("prompt_version"),
+                        "schema_version": template.get("schema_version") or "v1",
+                        "input_file_hashes": {"source_hash": request.source_hash},
+                        "skill_steps": {"chunk_id": chunk_id, "template_id": template_id, "duration_ms": extract_ms},
+                        "llm_usage": {},
+                        "total_cost": 0,
+                        "error_message": "invalid_chunk",
+                    }
+                )
                 results.append(
                     {
                         "chunk_id": chunk_id,
@@ -703,29 +1043,50 @@ async def ingest_commit(request: CommitRequest):
             images = [page_images[page_index - 1] for page_index in pages]
             llm_usage = {}
             structured_data = {}
-            
-            # Re-run extraction for commit to ensure data freshness and integrity
+
             if request.use_llm:
                 llm_prompt = template.get("prompt") or DEFAULT_PROMPT
-                llm_response = await llm_gateway.vision_completion(
-                    provider=settings.llm_provider,
-                    model=settings.llm_model,
+                extraction_skill = ExtractionSkill()
+                extraction_result = await extraction_skill.execute(
                     images=images,
                     prompt=llm_prompt,
-                    response_format={"type": "json_object"},
                 )
-                raw_content = llm_response.get("content", {})
-                if isinstance(raw_content, str):
-                    try:
-                        structured_data = json.loads(raw_content)
-                    except json.JSONDecodeError:
-                        structured_data = {}
-                else:
-                    structured_data = raw_content
-                llm_usage = llm_response.get("usage", {})
+                structured_data = extraction_result.get("structured_data", {})
+                llm_usage = extraction_result.get("llm_usage", {})
+            extract_ms = int((perf_counter() - extract_started_at) * 1000)
+            insert_run_log(
+                {
+                    "run_id": run_id,
+                    "project_id": request.project_id,
+                    "node_id": request.node_id,
+                    "record_id": None,
+                    "status": "SUCCESS",
+                    "stage": "extract",
+                    "prompt_version": template.get("prompt_version"),
+                    "schema_version": template.get("schema_version") or "v1",
+                    "input_file_hashes": {"source_hash": request.source_hash},
+                    "skill_steps": {"chunk_id": chunk_id, "template_id": template_id, "pages": pages, "duration_ms": extract_ms},
+                    "llm_usage": llm_usage,
+                    "total_cost": 0,
+                    "error_message": None,
+                }
+            )
 
+            _set_run_state(
+                run_id=run_id,
+                project_id=request.project_id,
+                node_id=request.node_id,
+                status="RUNNING",
+                current_stage="mapping",
+                last_success_stage="extract",
+                context={
+                    "chunk_id": chunk_id,
+                    "template_id": template_id,
+                    "source_hash": request.source_hash,
+                },
+            )
             chunk_evidence = [ref for ref in evidence_refs if ref.get("page") in pages]
-
+            mapping_started_at = perf_counter()
             mapping_result = mapping_skill.execute(
                 project_id=request.project_id,
                 node_id=request.node_id,
@@ -747,20 +1108,88 @@ async def ingest_commit(request: CommitRequest):
             )
             mapping_result["mapped"]["test_value_json"]["record_instance_id"] = record_instance_id
             mapping_result["mapped"]["input_fingerprint"] = record_instance_id
+            mapping_ms = int((perf_counter() - mapping_started_at) * 1000)
+            insert_run_log(
+                {
+                    "run_id": run_id,
+                    "project_id": request.project_id,
+                    "node_id": request.node_id,
+                    "record_id": None,
+                    "status": "SUCCESS",
+                    "stage": "mapping",
+                    "prompt_version": template.get("prompt_version"),
+                    "schema_version": template.get("schema_version") or "v1",
+                    "input_file_hashes": {"source_hash": request.source_hash},
+                    "skill_steps": {"chunk_id": chunk_id, "template_id": template_id, "duration_ms": mapping_ms},
+                    "llm_usage": {},
+                    "total_cost": 0,
+                    "error_message": None,
+                }
+            )
 
+            _set_run_state(
+                run_id=run_id,
+                project_id=request.project_id,
+                node_id=request.node_id,
+                status="RUNNING",
+                current_stage="validation",
+                last_success_stage="mapping",
+                context={
+                    "chunk_id": chunk_id,
+                    "template_id": template_id,
+                    "source_hash": request.source_hash,
+                },
+            )
             validation_skill = ValidationSkill(rules_override=template.get("validation_rules"))
+            validation_started_at = perf_counter()
             validation_result = validation_skill.execute(
                 mapping_result["mapped"],
                 mapping_result.get("meta"),
             )
+            validation_ms = int((perf_counter() - validation_started_at) * 1000)
+            insert_run_log(
+                {
+                    "run_id": run_id,
+                    "project_id": request.project_id,
+                    "node_id": request.node_id,
+                    "record_id": None,
+                    "status": "SUCCESS" if validation_result.is_valid else "FAILED",
+                    "stage": "validation",
+                    "prompt_version": template.get("prompt_version"),
+                    "schema_version": template.get("schema_version") or "v1",
+                    "input_file_hashes": {"source_hash": request.source_hash},
+                    "skill_steps": {
+                        "chunk_id": chunk_id,
+                        "template_id": template_id,
+                        "errors": validation_result.errors,
+                        "warnings": validation_result.warnings,
+                        "duration_ms": validation_ms,
+                    },
+                    "llm_usage": {},
+                    "total_cost": 0,
+                    "error_message": None if validation_result.is_valid else "; ".join(validation_result.errors),
+                }
+            )
 
             record_id = None
             deduped = False
-            
-            # Only persist if validation passed
             if request.persist_result and validation_result.is_valid:
+                _set_run_state(
+                    run_id=run_id,
+                    project_id=request.project_id,
+                    node_id=request.node_id,
+                    status="RUNNING",
+                    current_stage="persist",
+                    last_success_stage="validation",
+                    context={
+                        "chunk_id": chunk_id,
+                        "template_id": template_id,
+                        "source_hash": request.source_hash,
+                    },
+                )
                 from models.db import fetch_record_id_by_fingerprint
 
+                persist_started_at = perf_counter()
                 record_id = fetch_record_id_by_fingerprint(
                     input_fingerprint=record_instance_id,
                 )
@@ -768,6 +1197,30 @@ async def ingest_commit(request: CommitRequest):
                     deduped = True
                 else:
                     record_id = insert_professional_data(validation_result.normalized)
+                persist_ms = int((perf_counter() - persist_started_at) * 1000)
+                insert_run_log(
+                    {
+                        "run_id": run_id,
+                        "project_id": request.project_id,
+                        "node_id": request.node_id,
+                        "record_id": record_id,
+                        "status": "SUCCESS",
+                        "stage": "persist",
+                        "prompt_version": template.get("prompt_version"),
+                        "schema_version": template.get("schema_version") or "v1",
+                        "input_file_hashes": {"source_hash": request.source_hash},
+                        "skill_steps": {
+                            "chunk_id": chunk_id,
+                            "template_id": template_id,
+                            "deduped": deduped,
+                            "record_id": record_id,
+                            "duration_ms": persist_ms,
+                        },
+                        "llm_usage": {},
+                        "total_cost": 0,
+                        "error_message": None,
+                    }
+                )
 
             results.append(
                 {
@@ -787,30 +1240,40 @@ async def ingest_commit(request: CommitRequest):
                 }
             )
 
-            insert_run_log(
-                {
-                    "run_id": run_id,
-                    "project_id": request.project_id,
-                    "node_id": request.node_id,
-                    "record_id": record_id,
-                    "status": "SUCCESS" if validation_result.is_valid else "FAILED",
-                    "stage": "commit",
-                    "prompt_version": template.get("prompt_version"),
-                    "schema_version": template.get("schema_version"),
-                    "input_file_hashes": {"source_hash": request.source_hash},
-                    "skill_steps": {"chunk_id": chunk_id, "template_id": template_id},
-                    "llm_usage": llm_usage,
-                    "total_cost": 0,
-                    "error_message": None if validation_result.is_valid else "; ".join(validation_result.errors),
-                }
-            )
-
+        has_failed = any(item.get("status") == "failed" for item in results)
+        _set_run_state(
+            run_id=run_id,
+            project_id=request.project_id,
+            node_id=request.node_id,
+            status="FAILED" if has_failed else "SUCCESS",
+            current_stage="completed",
+            last_success_stage="validation",
+            context={
+                "result_count": len(results),
+                "failed_count": sum(1 for item in results if item.get("status") == "failed"),
+                "source_hash": request.source_hash,
+                "duration_ms": int((perf_counter() - pipeline_started_at) * 1000),
+            },
+            error_code="commit_partial_failed" if has_failed else None,
+            error_message="One or more chunks failed in commit." if has_failed else None,
+        )
         return {
             "run_id": run_id,
             "results": results,
         }
-    
+
     except Exception as exc:
+        _set_run_state(
+            run_id=run_id,
+            project_id=request.project_id,
+            node_id=request.node_id,
+            status="FAILED",
+            current_stage="exception",
+            last_success_stage=None,
+            context={"source_hash": request.source_hash},
+            error_code="commit_exception",
+            error_message=str(exc),
+        )
         insert_run_log(
             {
                 "run_id": run_id,
@@ -906,3 +1369,50 @@ async def confirm_result(request: ConfirmRequest):
             "policy": validation_result.policy,
         },
     }
+
+
+@router.post("/collection/resume")
+async def resume_collection_run(request: ResumeRequest):
+    """Resume a failed collection run from post-ingest stage."""
+    state = fetch_run_state(request.run_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="run_not_found")
+    context = state.get("context") or {}
+    ingest_result = context.get("ingest_result")
+    if not ingest_result:
+        raise HTTPException(status_code=400, detail="resume_context_missing_ingest_result")
+
+    if state.get("status") == "SUCCESS":
+        raise HTTPException(status_code=400, detail="run_already_succeeded")
+
+    from_stage = request.from_stage or "parse"
+    if from_stage != "parse":
+        raise HTTPException(status_code=400, detail="only_parse_stage_resume_supported")
+
+    try:
+        return await _run_post_ingest_pipeline(
+            run_id=request.run_id,
+            project_id=state["project_id"],
+            node_id=state.get("node_id"),
+            node_label=context.get("node_label"),
+            prompt=context.get("prompt"),
+            template_id=context.get("template_id"),
+            use_llm=bool(context.get("use_llm", True)),
+            persist_result=bool(context.get("persist_result", False)),
+            ingest_result=ingest_result,
+            file_type=context.get("file_type") or ("pdf" if str(ingest_result.get("filename", "")).lower().endswith(".pdf") else "image"),
+            file_size=int(context.get("file_size") or 0),
+        )
+    except Exception as exc:
+        _set_run_state(
+            run_id=request.run_id,
+            project_id=state["project_id"],
+            node_id=state.get("node_id"),
+            status="FAILED",
+            current_stage="exception",
+            last_success_stage=state.get("last_success_stage"),
+            context=context,
+            error_code="resume_failed",
+            error_message=str(exc),
+        )
+        raise HTTPException(status_code=500, detail=f"Resume failed: {str(exc)}")

@@ -14,6 +14,7 @@ export default defineConfig({
     alias: {
       // Alias @ to the src directory
       '@': path.resolve(__dirname, './src'),
+      '@reactflow/core': path.resolve(__dirname, './node_modules/@reactflow/core/dist/esm/index.js'),
     },
   },
   server: {

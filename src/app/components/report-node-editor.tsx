@@ -168,35 +168,42 @@ export default function ReportNodeEditor({
 
   // 参考规范 - 分别跟踪系统规范和专家文档的选中状态
   const [referenceTab, setReferenceTab] = useState<'system' | 'user'>(node.data.referenceTab || 'system');
-  const [systemReferenceId, setSystemReferenceId] = useState<string>(() => {
-    // 优先使用新的数据结构
+  const [systemReferenceIds, setSystemReferenceIds] = useState<string[]>(() => {
+    if (Array.isArray(node.data.systemReferenceIds)) {
+      return node.data.systemReferenceIds;
+    }
     if (node.data.systemReferenceId) {
-      return node.data.systemReferenceId;
+      return [node.data.systemReferenceId];
     }
-    // 兼容旧数据结构
     if (node.data.referenceTab === 'system' && node.data.referenceId) {
-      return node.data.referenceId;
+      return [node.data.referenceId];
     }
-    return ''; // 新节点默认不选中
+    return [];
   });
-  const [userReferenceId, setUserReferenceId] = useState<string>(() => {
-    // 优先使用新的数据结构
+  const [userReferenceIds, setUserReferenceIds] = useState<string[]>(() => {
+    if (Array.isArray(node.data.userReferenceIds)) {
+      return node.data.userReferenceIds;
+    }
     if (node.data.userReferenceId) {
-      return node.data.userReferenceId;
+      return [node.data.userReferenceId];
     }
-    // 兼容旧数据结构
     if (node.data.referenceTab === 'user' && node.data.referenceId) {
-      return node.data.referenceId;
+      return [node.data.referenceId];
     }
-    return ''; // 新节点默认不选中
+    return [];
   });
-  // 当前标签页的选中ID（用于显示）
-  const selectedReferenceId = referenceTab === 'system' ? systemReferenceId : userReferenceId;
-  const setSelectedReferenceId = referenceTab === 'system' ? setSystemReferenceId : setUserReferenceId;
+  const selectedReferenceIds = referenceTab === 'system' ? systemReferenceIds : userReferenceIds;
+  const setSelectedReferenceIds = referenceTab === 'system' ? setSystemReferenceIds : setUserReferenceIds;
   const [searchKeyword, setSearchKeyword] = useState('');
   
   // 文档预览状态
   const [previewDoc, setPreviewDoc] = useState<{title: string, content: string} | null>(null);
+
+  const toggleReferenceId = (refId: string) => {
+    setSelectedReferenceIds((prev) => (
+      prev.includes(refId) ? prev.filter((id) => id != refId) : [...prev, refId]
+    ));
+  };
 
   // 中文数字转阿拉伯数字
   const chineseToNumber = (cn: string): number => {
@@ -261,22 +268,28 @@ export default function ReportNodeEditor({
 
   // 当 node 变化时，更新规范和文档的选中状态
   useEffect(() => {
-    if (node.data.systemReferenceId) {
-      setSystemReferenceId(node.data.systemReferenceId);
-    } else if (node.data.referenceTab === 'system' && node.data.referenceId) {
-      setSystemReferenceId(node.data.referenceId);
-    } else {
-      setSystemReferenceId('');
-    }
-    
-    if (node.data.userReferenceId) {
-      setUserReferenceId(node.data.userReferenceId);
-    } else if (node.data.referenceTab === 'user' && node.data.referenceId) {
-      setUserReferenceId(node.data.referenceId);
-    } else {
-      setUserReferenceId('');
-    }
-  }, [node.id, node.data.systemReferenceId, node.data.userReferenceId, node.data.referenceId, node.data.referenceTab]);
+    const nextSystemIds = Array.isArray(node.data.systemReferenceIds)
+      ? node.data.systemReferenceIds
+      : (node.data.systemReferenceId
+        ? [node.data.systemReferenceId]
+        : (node.data.referenceTab === 'system' && node.data.referenceId ? [node.data.referenceId] : []));
+    setSystemReferenceIds(nextSystemIds);
+
+    const nextUserIds = Array.isArray(node.data.userReferenceIds)
+      ? node.data.userReferenceIds
+      : (node.data.userReferenceId
+        ? [node.data.userReferenceId]
+        : (node.data.referenceTab === 'user' && node.data.referenceId ? [node.data.referenceId] : []));
+    setUserReferenceIds(nextUserIds);
+  }, [
+    node.id,
+    node.data.systemReferenceIds,
+    node.data.userReferenceIds,
+    node.data.systemReferenceId,
+    node.data.userReferenceId,
+    node.data.referenceId,
+    node.data.referenceTab,
+  ]);
 
   // 根据标签页获取基础数据
   const baseReferences = referenceTab === 'system' ? SYSTEM_REFERENCES : USER_REFERENCES;
@@ -297,33 +310,44 @@ export default function ReportNodeEditor({
   }, [baseReferences, searchKeyword]);
 
   const handleSave = () => {
-    // 获取系统规范和专家文档的引用对象
-    const systemRef = SYSTEM_REFERENCES.find(ref => ref.id === systemReferenceId);
-    const userRef = USER_REFERENCES.find(ref => ref.id === userReferenceId);
-    
-    // 构建更新数据，同时保存系统规范和专家文档
+    // ????????????????????
+    const systemRefs = SYSTEM_REFERENCES.filter(ref => systemReferenceIds.includes(ref.id));
+    const userRefs = USER_REFERENCES.filter(ref => userReferenceIds.includes(ref.id));
+
+    const primarySystemRef = systemRefs[0];
+    const primaryUserRef = userRefs[0];
+
+    // ????????????????????
     const updateData: any = {
       ...node.data,
       label,
       chapterNumber,
       templateStyle,
       sourceNodeId: sourceNodeId || null,
-      // 系统规范
-      systemReferenceId: systemReferenceId || null,
-      systemReferenceCode: systemRef ? systemRef.code : '',
-      // 专家文档
-      userReferenceId: userReferenceId || null,
-      userReferenceCode: userRef ? userRef.code : '',
+      // ????????
+      systemReferenceIds,
+      systemReferenceCodes: systemRefs.map(ref => ref.code),
+      systemReferenceId: primarySystemRef ? primarySystemRef.id : null,
+      systemReferenceCode: primarySystemRef ? primarySystemRef.code : '',
+      // ????????
+      userReferenceIds,
+      userReferenceCodes: userRefs.map(ref => ref.code),
+      userReferenceId: primaryUserRef ? primaryUserRef.id : null,
+      userReferenceCode: primaryUserRef ? primaryUserRef.code : '',
     };
-    
-    // 兼容旧数据结构（保留当前标签页的选中作为 referenceId/referenceTab/referenceCode）
-    const currentRef = referenceTab === 'system' ? systemRef : userRef;
-    const currentRefId = referenceTab === 'system' ? systemReferenceId : userReferenceId;
-    updateData.referenceId = currentRefId || null;
+
+    // ???????????????????? referenceId/referenceTab/referenceCode?
+    const currentRefIds = referenceTab === 'system' ? systemReferenceIds : userReferenceIds;
+    const currentRefId = currentRefIds.length ? currentRefIds[currentRefIds.length - 1] : null;
+    const currentRef = referenceTab === 'system'
+      ? systemRefs.find(ref => ref.id === currentRefId)
+      : userRefs.find(ref => ref.id === currentRefId);
+    updateData.referenceId = currentRefId;
     updateData.referenceTab = referenceTab;
     updateData.referenceCode = currentRef ? currentRef.code : '';
-    
+
     onUpdate({
+
       ...node,
       data: updateData,
     });
@@ -526,7 +550,7 @@ export default function ReportNodeEditor({
             <div className="space-y-0.5 max-h-[360px] overflow-y-auto px-1">
               {filteredReferences.length > 0 ? (
                 filteredReferences.map((ref) => {
-                  const isSelected = ref.id === selectedReferenceId;
+                  const isSelected = selectedReferenceIds.includes(ref.id);
                   const typeInfo = getStandardType(ref.code);
                   const userTag = { text: '记录', color: 'bg-blue-50 text-blue-600' };
                   
@@ -540,7 +564,7 @@ export default function ReportNodeEditor({
                           : 'hover:bg-white border-transparent'
                         }
                       `}
-                      onClick={() => setSelectedReferenceId(ref.id)}
+                      onClick={() => toggleReferenceId(ref.id)}
                     >
                       <div className="flex-1 min-w-0 pr-2 cursor-pointer flex flex-col justify-center">
                         <div className={`text-xs font-medium truncate leading-4 ${isSelected ? 'text-emerald-700' : 'text-slate-700'}`}>

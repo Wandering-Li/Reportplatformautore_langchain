@@ -43,6 +43,18 @@
 - pip
 - git
 
+### Recommended (cross-platform)
+
+Run one script to set up venv/.env and start backend + frontend:
+
+```bash
+# Windows PowerShell
+scripts\dev.ps1
+
+# Linux/WSL
+bash scripts/dev.sh
+```
+
 ### 安装与运行
 
 #### 1. 克隆仓库
@@ -286,7 +298,7 @@ GET /api/run/{run_id}
 
 ```
 # 数据库配置
-DATABASE_URL=sqlite:///./phase0.db
+db_url=sqlite:///./phase0.db
 
 # LLM配置
 LLM_PROVIDER=openai

@@ -35,17 +35,35 @@ function getTopLevelChapterIndex(chapterNumber: string): number {
 function ReportNode({ data }: any) {
   // 获取规范和文档信息
   // 优先使用新的数据结构（systemReferenceCode/userReferenceCode），兼容旧的数据结构（referenceCode/referenceTab）
-  const systemReferenceCode = data.systemReferenceCode || (data.referenceTab === 'system' ? (data.referenceCode || data.referenceSpec) : '');
-  const userReferenceCode = data.userReferenceCode || (data.referenceTab === 'user' ? (data.referenceCode || data.referenceSpec) : '');
-  
-  // 构建显示标签列表
+  let systemReferenceCodes: string[] = [];
+  let userReferenceCodes: string[] = [];
+
+  if (Array.isArray(data.systemReferenceCodes)) {
+    systemReferenceCodes = data.systemReferenceCodes;
+  } else if (data.systemReferenceCode) {
+    systemReferenceCodes = [data.systemReferenceCode];
+  }
+
+  if (Array.isArray(data.userReferenceCodes)) {
+    userReferenceCodes = data.userReferenceCodes;
+  } else if (data.userReferenceCode) {
+    userReferenceCodes = [data.userReferenceCode];
+  }
+
+  if (systemReferenceCodes.length === 0) {
+    const legacySystemReference = data.referenceTab === 'system' ? (data.referenceCode || data.referenceSpec) : '';
+    if (legacySystemReference) systemReferenceCodes = [legacySystemReference];
+  }
+
+  if (userReferenceCodes.length === 0) {
+    const legacyUserReference = data.referenceTab === 'user' ? (data.referenceCode || data.referenceSpec) : '';
+    if (legacyUserReference) userReferenceCodes = [legacyUserReference];
+  }
+
+  // ????????
   const referenceLabels: string[] = [];
-  if (systemReferenceCode) {
-    referenceLabels.push(`规范：${systemReferenceCode}`);
-  }
-  if (userReferenceCode) {
-    referenceLabels.push(`文档：${userReferenceCode}`);
-  }
+  systemReferenceCodes.forEach((code) => referenceLabels.push(`???${code}`));
+  userReferenceCodes.forEach((code) => referenceLabels.push(`???${code}`));
 
   const status = data.status || 'idle'; // idle, running, completed
 

@@ -210,6 +210,149 @@ def insert_run_log(payload: Dict[str, Any]) -> Optional[str]:
         return str(row[0]) if row else None
 
 
+def _ensure_run_state_table() -> None:
+    query = text(
+        """
+        create table if not exists run_state (
+            run_id text primary key,
+            project_id text not null,
+            node_id text,
+            status text not null,
+            current_stage text,
+            last_success_stage text,
+            context text,
+            error_code text,
+            error_message text,
+            created_at timestamp default current_timestamp,
+            updated_at timestamp default current_timestamp
+        )
+        """
+    )
+    with get_engine().begin() as conn:
+        conn.execute(query)
+
+
+def upsert_run_state(payload: Dict[str, Any]) -> None:
+    _ensure_run_state_table()
+    engine = get_engine()
+    params = {
+        **payload,
+        "context": json.dumps(payload.get("context") or {}, ensure_ascii=False),
+    }
+    if engine.dialect.name == "postgresql":
+        query = text(
+            """
+            insert into run_state (
+                run_id,
+                project_id,
+                node_id,
+                status,
+                current_stage,
+                last_success_stage,
+                context,
+                error_code,
+                error_message
+            )
+            values (
+                :run_id,
+                :project_id,
+                :node_id,
+                :status,
+                :current_stage,
+                :last_success_stage,
+                :context,
+                :error_code,
+                :error_message
+            )
+            on conflict (run_id) do update set
+                project_id = excluded.project_id,
+                node_id = excluded.node_id,
+                status = excluded.status,
+                current_stage = excluded.current_stage,
+                last_success_stage = excluded.last_success_stage,
+                context = excluded.context,
+                error_code = excluded.error_code,
+                error_message = excluded.error_message,
+                updated_at = current_timestamp
+            """
+        )
+    else:
+        query = text(
+            """
+            insert into run_state (
+                run_id,
+                project_id,
+                node_id,
+                status,
+                current_stage,
+                last_success_stage,
+                context,
+                error_code,
+                error_message,
+                updated_at
+            )
+            values (
+                :run_id,
+                :project_id,
+                :node_id,
+                :status,
+                :current_stage,
+                :last_success_stage,
+                :context,
+                :error_code,
+                :error_message,
+                current_timestamp
+            )
+            on conflict(run_id) do update set
+                project_id = excluded.project_id,
+                node_id = excluded.node_id,
+                status = excluded.status,
+                current_stage = excluded.current_stage,
+                last_success_stage = excluded.last_success_stage,
+                context = excluded.context,
+                error_code = excluded.error_code,
+                error_message = excluded.error_message,
+                updated_at = current_timestamp
+            """
+        )
+
+    with engine.begin() as conn:
+        conn.execute(query, params)
+
+
+def fetch_run_state(run_id: str) -> Optional[Dict[str, Any]]:
+    _ensure_run_state_table()
+    query = text(
+        """
+        select
+            run_id,
+            project_id,
+            node_id,
+            status,
+            current_stage,
+            last_success_stage,
+            context,
+            error_code,
+            error_message,
+            created_at,
+            updated_at
+        from run_state
+        where run_id = :run_id
+        limit 1
+        """
+    )
+    with get_engine().begin() as conn:
+        row = conn.execute(query, {"run_id": run_id}).mappings().first()
+    if not row:
+        return None
+    item = dict(row)
+    try:
+        item["context"] = json.loads(item.get("context") or "{}")
+    except json.JSONDecodeError:
+        item["context"] = {}
+    return item
+
+
 def fetch_record_id_by_fingerprint(
     input_fingerprint: str,
 ) -> Optional[str]:
